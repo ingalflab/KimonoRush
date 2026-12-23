@@ -1,43 +1,44 @@
 {
-  "name": "PURPETTELLA",
+  "name": "KIMONO RUSH",
   "owner": "ingalflab",
-  "repo": "Purpettella",
+  "repo": "KimonoRush",
   "titleSuffix": "AlfLab",
-  "accent": "#38bdf8",
-  "accentDark": "#0284c7",
+  "accent": "#ef4444",
+  "accentDark": "#991b1b",
   "icon": "icona.png",
   "banner": "titolo.png",
-  "description": "Descrizione di Purpettella e delle sue funzionalità principali.",
+  "description": "Gioco arcade di arti marziali per Android con vista frontale 2.5D: nei panni di un lottatore in kimono bianco affronta ondate di avversari in kimono nero lungo un pavimento in legno in movimento dentro una pagoda cinese.",
   "badges": [
-    "App Mobile",
-    "Android 7.0+"
+    "Gioco Arcade",
+    "Android 7.0+",
+    "Arti Marziali"
   ],
   "features": [
     {
       "icon": "01",
-      "title": "Funzione principale",
-      "text": "Spiegazione breve del primo punto di forza."
+      "title": "Vista Frontale 2.5D",
+      "text": "Prospettiva dinamica lungo il corridoio della pagoda con pavimento in doghe di legno e pilastri che scorrono verso il protagonista."
     },
     {
       "icon": "02",
-      "title": "Velocità e semplicità",
-      "text": "Spiegazione breve del secondo punto di forza."
+      "title": "Combattimento Reattivo",
+      "text": "Colpisci a sinistra, al centro o a destra mentre gli avversari in kimono nero convergono su di te, carica le combo e scatena l'Onda Chi."
     },
     {
       "icon": "03",
-      "title": "Aggiornamenti continui",
-      "text": "Spiegazione breve del terzo punto di forza."
+      "title": "Atmosfera Pagoda Cinese",
+      "text": "Ambientazione orientale con tetto stile pagoda, lanterne oscillanti, travi scure e animazioni arcade fluide a 60 FPS."
     }
   ],
   "blocksTitle": "Dettagli e Note",
   "blocks": [
     {
-      "title": "Come funziona",
-      "text": "Indicazioni rapide su come usare Purpettella al primo avvio."
+      "title": "Come si gioca",
+      "text": "Tocca direttamente le zone Sinistra, Centro o Destra dello schermo (oppure usa i pulsanti rapidi in basso) al momento giusto per respingere i lottatori in kimono nero. Concatena i colpi per riempire la barra Chi e attivare l'Onda Chi."
     },
     {
-      "title": "Installazione",
-      "text": "Scarica il pacchetto dalla release qui sopra e segui le istruzioni del tuo sistema."
+      "title": "Installazione APK",
+      "text": "Scarica il file .apk dalla release GitHub qui sopra, aprilo sul tuo dispositivo Android 7.0 o superiore e consenti l'installazione da origini sconosciute se richiesto."
     }
   ]
 }
