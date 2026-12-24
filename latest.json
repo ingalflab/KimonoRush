@@ -1,17 +1,17 @@
 {
-  "tag": "v1.0.0.8",
-  "date": "23/12/2026",
-  "file": "KimonoRush_PvtCode-v1.0.0.8.apk",
+  "tag": "v1.0.0.9",
+  "date": "24/12/2026",
+  "file": "KimonoRush_PvtCode-v1.0.0.9.apk",
   "size": "42 MB",
-  "url": "https://github.com/ingalflab/KimonoRush/releases/download/v1.0.0.8/KimonoRush_PvtCode-v1.0.0.8.apk",
+  "url": "https://github.com/ingalflab/KimonoRush/releases/download/v1.0.0.9/KimonoRush_PvtCode-v1.0.0.9.apk",
   "arm64": {
-    "file": "KimonoRush_PvtCode-v1.0.0.8-ARM64.apk",
+    "file": "KimonoRush_PvtCode-v1.0.0.9-ARM64.apk",
     "size": "16 MB",
-    "url": "https://github.com/ingalflab/KimonoRush/releases/download/v1.0.0.8/KimonoRush_PvtCode-v1.0.0.8-ARM64.apk"
+    "url": "https://github.com/ingalflab/KimonoRush/releases/download/v1.0.0.9/KimonoRush_PvtCode-v1.0.0.9-ARM64.apk"
   },
   "arm32": {
-    "file": "KimonoRush_PvtCode-v1.0.0.8-ARM32.apk",
+    "file": "KimonoRush_PvtCode-v1.0.0.9-ARM32.apk",
     "size": "13 MB",
-    "url": "https://github.com/ingalflab/KimonoRush/releases/download/v1.0.0.8/KimonoRush_PvtCode-v1.0.0.8-ARM32.apk"
+    "url": "https://github.com/ingalflab/KimonoRush/releases/download/v1.0.0.9/KimonoRush_PvtCode-v1.0.0.9-ARM32.apk"
   }
 }
