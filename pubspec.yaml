@@ -1,0 +1,28 @@
+name: kimonorush
+description: "Kimono Rush - Gioco arcade di arti marziali in una pagoda cinese."
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.4
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  video_player: ^2.9.2
+  audioplayers: ^6.1.0
+  material_ui: any
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - asset/img/
+    - asset/audio/
+    - asset/intro/
