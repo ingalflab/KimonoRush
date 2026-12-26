@@ -5,14 +5,46 @@ on:
   # Se vuoi che parta da solo ogni volta che pubblichi una nuova Release, scommenta queste 2 righe:
   # release:
   #   types: [published]
+    inputs:
+      app_repo:
+        description: "Repository dell'app"
+        required: false
+        default: ""
+        type: string
+      show_repo:
+        description: "Repository preview/vetrina"
+        required: false
+        default: ""
+        type: string
+      asset_action:
+        description: "Azione da eseguire (es. prew, o azioni future)"
+        required: false
+        default: "prew"
+        type: string
+      asset_args:
+        description: "Parametri testuali per l'azione"
+        required: false
+        default: ""
+        type: string
+      bot_id:
+        description: "ID del bot Telegram"
+        required: false
+        default: ""
+        type: string
+      chat_id:
+        description: "ID della chat Telegram"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   capture-preview:
+    if: inputs.asset_action == '' || inputs.asset_action == 'prew'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repo pubblico
@@ -61,16 +93,632 @@ jobs:
           PY
           ls -lh app.apk
 
-      - name: Assicura ffmpeg e abilita KVM
+      - name: Assicura ffmpeg, pillow e abilita KVM
         run: |
           if ! command -v ffmpeg >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
           fi
+          pip install -q pillow
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Avvia Emulatore, registra gameplay.mp4 e scatta screen1..3.png
+      - name: Prepara script di cattura intelligente
+        run: |
+          cat << 'EOF' > auto_play.py
+          import os, re, shutil, subprocess, sys, time
+          import xml.etree.ElementTree as ET
+          from PIL import Image, ImageChops
+
+          PREVIEW_DIR = "preview"
+          TOTAL_SCREENSHOTS = 15
+          TOTAL_VIDEO_SECONDS = 310  # ~5 minuti e 10 secondi
+          CHUNK_MAX_SECONDS = 155    # sotto il limite di 180s di adb emu screenrecord
+
+          os.makedirs(PREVIEW_DIR, exist_ok=True)
+
+          def screen_path(idx):
+              return os.path.join(PREVIEW_DIR, f"screen{idx}.png")
+
+          def adb(args, check=False):
+              return subprocess.run(["adb"] + args, capture_output=True, text=True, check=check)
+
+          def screencap(path):
+              with open(path, "wb") as f:
+                  subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=f, check=True)
+
+          def avg_diff(p1, p2):
+              with Image.open(p1) as i1, Image.open(p2) as i2:
+                  w, h = i1.size
+                  box = (0, int(h * 0.06), w, int(h * 0.92))
+                  a = i1.convert("RGB").crop(box).resize((270, 500))
+                  b = i2.convert("RGB").crop(box).resize((270, 500))
+                  raw = ImageChops.difference(a, b).tobytes()
+                  return sum(raw) / len(raw)
+
+          def tap(x, y):
+              print(f"TAP -> ({x}, {y})", flush=True)
+              adb(["shell", "input", "tap", str(x), str(y)])
+
+          def swipe(x1, y1, x2, y2, ms=280):
+              adb(["shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), str(ms)])
+
+          class ChunkRecorder:
+              def __init__(self):
+                  self.chunk_idx = 0
+                  self.started_at = 0.0
+                  self.active = False
+
+              def start_next(self):
+                  if self.active:
+                      res = adb(["emu", "screenrecord", "stop"])
+                      print(f"Stop chunk {self.chunk_idx}: {(res.stdout + res.stderr).strip()}", flush=True)
+                      time.sleep(1.5)
+                      self.active = False
+                  self.chunk_idx += 1
+                  out_file = f"raw_part_{self.chunk_idx}.webm"
+                  if os.path.exists(out_file):
+                      os.remove(out_file)
+                  res = adb(["emu", "screenrecord", "start", "--time-limit", "175", out_file])
+                  print(f"Start chunk {self.chunk_idx} -> {out_file}: {(res.stdout + res.stderr).strip()}", flush=True)
+                  self.started_at = time.monotonic()
+                  self.active = True
+
+              def ensure_running(self):
+                  if not self.active:
+                      self.start_next()
+                  elif (time.monotonic() - self.started_at) >= CHUNK_MAX_SECONDS:
+                      self.start_next()
+
+              def stop(self):
+                  if self.active:
+                      res = adb(["emu", "screenrecord", "stop"])
+                      print(f"Stop finale chunk {self.chunk_idx}: {(res.stdout + res.stderr).strip()}", flush=True)
+                      time.sleep(2.5)
+                      self.active = False
+
+          def dump_ui_nodes():
+              adb(["shell", "rm", "-f", "/sdcard/ui.xml"])
+              dres = adb(["shell", "uiautomator", "dump", "--compressed", "/sdcard/ui.xml"])
+              if dres.returncode != 0:
+                  print("uiautomator dump fallito:", (dres.stdout + " " + dres.stderr).strip(), flush=True)
+              res = adb(["pull", "/sdcard/ui.xml", "ui.xml"])
+              if res.returncode != 0 or not os.path.exists("ui.xml"):
+                  return []
+              nodes = []
+              try:
+                  root = ET.parse("ui.xml").getroot()
+                  for n in root.iter("node"):
+                      txt = (n.attrib.get("text") or "").strip()
+                      desc = (n.attrib.get("content-desc") or "").strip()
+                      res_id = (n.attrib.get("resource-id") or "").strip()
+                      label = (txt + " " + desc).strip()
+                      bounds = n.attrib.get("bounds", "")
+                      m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
+                      if m:
+                          x1, y1, x2, y2 = map(int, m.groups())
+                          w, h = max(0, x2 - x1), max(0, y2 - y1)
+                          cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                          nodes.append({
+                              "pkg": n.attrib.get("package", ""),
+                              "label": label,
+                              "res_id": res_id,
+                              "clickable": n.attrib.get("clickable") == "true",
+                              "scrollable": n.attrib.get("scrollable") == "true",
+                              "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                              "w": w, "h": h,
+                              "cx": cx, "cy": cy,
+                          })
+              except Exception as e:
+                  print("XML parse error:", e, flush=True)
+              return nodes
+
+          ERR_TEXT_RE = re.compile(
+              r"(isn't responding|keeps stopping|has stopped|non risponde|continua a interrompersi|process system|system ui)",
+              re.I,
+          )
+          ERR_BTN_RE = re.compile(
+              r"^(close app|wait|ok|dismiss|got it|chiudi app|attendi|chiudi|ignora)$",
+              re.I,
+          )
+          PERM_BTN_RE = re.compile(
+              r"^(allow|while using the app|only this time|consenti|mentre usi l'app|solo questa volta|ok)$",
+              re.I,
+          )
+
+          AVOID_RE = re.compile(
+              r"(delete account|elimina account|rimuovi account|logout|disconnetti|esci dal gioco|quit|privacy|terms|termini|condizioni|rate|vota|recensione|share|condividi|support|assistenza|discord|facebook|instagram|youtube|twitter|tiktok|buy now|acquista ora|paga|abbon)",
+              re.I,
+          )
+          BACK_RE = re.compile(
+              r"^(indietro|back|chiudi|close|esci|exit|annulla|cancel|ritorna|return|home|×|x|←|<)$",
+              re.I,
+          )
+          FEATURE_RE = re.compile(
+              r"(negozio|shop|store|mercato|personagg|character|hero|eroi|skin|arm[ia]|weapon|equip|inventar|potenzia|upgrade|abilit|skill|livell|level|mapp|map|mondo|world|sfid|challeng|mission|quest|event|classific|leaderboard|obiettiv|achiev|premi|reward|daily|giornal|collezion|collection|profil|profilo|modalit|mode|torneo|tournament|arena|avventur|adventure|arcade|storia|story|capitolo|chapter|stagion|season|carte|cards|deck|mazzo|gacha|evoca|summon|baule|chest|impostazion|settings|opzioni|options|info|regole|rules|guida)",
+              re.I,
+          )
+          PLAY_RE = re.compile(
+              r"(inizia|gioca|play|start|avvia|nuova|continua|continue|prosegui|next|avanti|vai|go|combatt|fight|battle|battaglia|entra|enter|seleziona|select|conferma|confirm|pronto|ready|riprova|retry|riprendi|resume|attacca|attack|usa|use)",
+              re.I,
+          )
+
+          def get_window_focus():
+              res = adb(["shell", "dumpsys", "window"])
+              lines = []
+              for line in (res.stdout or "").splitlines():
+                  if "mCurrentFocus" in line or "mFocusedApp" in line:
+                      lines.append(line.strip())
+              return " | ".join(lines)
+
+          def dismiss_interruptions(allow_permissions=True):
+              nodes = dump_ui_nodes()
+              focus = get_window_focus()
+              has_err_text = any(ERR_TEXT_RE.search(n["label"]) for n in nodes)
+              has_err_focus = bool(re.search(r"(not responding|application error|crash)", focus, re.I))
+
+              if has_err_text or has_err_focus:
+                  print(f"Rilevato dialogo di errore sistema (focus={focus})", flush=True)
+                  for n in nodes:
+                      if ERR_BTN_RE.match(n["label"]):
+                          print(f"Chiudo dialogo errore premendo [{n['label']}]", flush=True)
+                          tap(n["cx"], n["cy"])
+                          time.sleep(1.5)
+                          return True
+                  adb(["shell", "input", "keyevent", "KEYCODE_DPAD_DOWN"])
+                  adb(["shell", "input", "keyevent", "KEYCODE_DPAD_DOWN"])
+                  adb(["shell", "input", "keyevent", "KEYCODE_ENTER"])
+                  time.sleep(1.5)
+                  return True
+
+              if allow_permissions:
+                  for n in nodes:
+                      if n["pkg"] == "com.android.permissioncontroller" and PERM_BTN_RE.match(n["label"]):
+                          print(f"Accetto permesso Android [{n['label']}]", flush=True)
+                          tap(n["cx"], n["cy"])
+                          time.sleep(1.0)
+                          return True
+              return False
+
+          def dismiss_system_dialogs_on_boot(max_rounds=6):
+              time.sleep(2.0)
+              clean_streak = 0
+              for i in range(max_rounds):
+                  acted = dismiss_interruptions(allow_permissions=False)
+                  if acted:
+                      clean_streak = 0
+                  else:
+                      clean_streak += 1
+                      if clean_streak >= 2:
+                          print(f"Schermata pulita verificata ({i+1} controlli).", flush=True)
+                          break
+                  time.sleep(1.5)
+
+          def ensure_app_foreground(pkg):
+              dismiss_interruptions()
+              focus = get_window_focus()
+              if pkg in focus:
+                  return True
+              print(f"App non in primo piano (focus={focus}), torno nell'app...", flush=True)
+              adb(["shell", "input", "keyevent", "KEYCODE_BACK"])
+              time.sleep(1.2)
+              focus2 = get_window_focus()
+              if pkg in focus2:
+                  return True
+              adb(["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"])
+              time.sleep(3.0)
+              dismiss_interruptions()
+              return False
+
+          if len(sys.argv) < 2:
+              raise SystemExit("Uso: auto_play.py [--dismiss-dialogs | <package>]")
+
+          if sys.argv[1] == "--dismiss-dialogs":
+              dismiss_system_dialogs_on_boot()
+              if os.path.exists("ui.xml"):
+                  os.remove("ui.xml")
+              sys.exit(0)
+
+          pkg = sys.argv[1]
+
+          # Avvia il primo segmento di registrazione video direttamente da qui
+          recorder = ChunkRecorder()
+          recorder.start_next()
+          session_start = time.monotonic()
+
+          # 1. Avvia l'app e attende che l'eventuale intro finisca
+          adb(["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"])
+          time.sleep(5)
+          dismiss_interruptions()
+
+          screencap("tmp_prev.png")
+          for _ in range(5):
+              recorder.ensure_running()
+              time.sleep(2)
+              dismiss_interruptions()
+              screencap("tmp_curr.png")
+              d = avg_diff("tmp_prev.png", "tmp_curr.png")
+              print(f"Attesa intro/menu diff={d:.2f}", flush=True)
+              shutil.move("tmp_curr.png", "tmp_prev.png")
+              if d < 1.5:
+                  break
+
+          shutil.copy2("tmp_prev.png", screen_path(1))
+          with Image.open(screen_path(1)) as im:
+              W, H = im.size
+          print(f"Risoluzione rilevata: {W}x{H}", flush=True)
+
+          # Storico pulsanti visitati per variare gli elementi esplorati
+          click_history = {}
+
+          def btn_key(n):
+              lbl = re.sub(r"\s+", " ", (n["label"] or n["res_id"]).lower())[:36]
+              return (lbl, n["cx"] // 40, n["cy"] // 40)
+
+          def record_click(key):
+              entry = click_history.get(key, {"count": 0, "last_ts": 0.0})
+              entry["count"] += 1
+              entry["last_ts"] = time.monotonic()
+              click_history[key] = entry
+
+          def get_interactive_buttons(nodes):
+              btns = []
+              for n in nodes:
+                  if n["pkg"] in ("com.android.systemui", "com.android.launcher3", "com.google.android.apps.nexuslauncher"):
+                      continue
+                  if n["cy"] < int(H * 0.05) or n["cy"] > int(H * 0.93):
+                      continue
+                  if n["cx"] < int(W * 0.04) or n["cx"] > int(W * 0.96):
+                      continue
+                  # Ignora contenitori enormi di sfondo
+                  if n["w"] > int(W * 0.88) and n["h"] > int(H * 0.65):
+                      continue
+                  if n["label"] and AVOID_RE.search(n["label"]):
+                      continue
+                  if n["clickable"] or len(n["label"]) > 0 or len(n["res_id"]) > 0:
+                      btns.append(n)
+              return btns
+
+          def pick_best_button(nodes, mode="explore"):
+              btns = get_interactive_buttons(nodes)
+              if not btns:
+                  return None
+              now = time.monotonic()
+              scored = []
+              for n in btns:
+                  key = btn_key(n)
+                  hist = click_history.get(key, {"count": 0, "last_ts": 0.0})
+                  score = -hist["count"] * 120
+                  if hist["last_ts"] > 0 and (now - hist["last_ts"]) < 50:
+                      score -= 80
+                  lbl = (n["label"] + " " + n["res_id"]).strip()
+                  if BACK_RE.match(n["label"]):
+                      score += -60 if mode in ("explore", "play") else 100
+                  elif mode == "explore":
+                      if FEATURE_RE.search(lbl):
+                          score += 75
+                      elif PLAY_RE.search(lbl):
+                          score += 35
+                      elif n["label"]:
+                          score += 50
+                      elif n["clickable"]:
+                          score += 25
+                  elif mode == "play":
+                      if PLAY_RE.search(lbl):
+                          score += 85
+                      elif FEATURE_RE.search(lbl):
+                          score += 30
+                      elif n["label"]:
+                          score += 20
+                      elif n["clickable"]:
+                          score += 10
+                  scored.append((score, key, n))
+              scored.sort(key=lambda item: item[0], reverse=True)
+              return scored[0][1], scored[0][2], scored[0][0]
+
+          def scroll_if_present(nodes):
+              for n in nodes:
+                  if n["scrollable"] and n["w"] > int(W * 0.35) and n["h"] > int(H * 0.25):
+                      cx, cy = n["cx"], n["cy"]
+                      if n["w"] > n["h"] * 1.4:
+                          swipe(int(n["x2"] - n["w"] * 0.2), cy, int(n["x1"] + n["w"] * 0.2), cy, 350)
+                      else:
+                          swipe(cx, int(n["y1"] + n["h"] * 0.72), cx, int(n["y1"] + n["h"] * 0.28), 350)
+                      time.sleep(1.2)
+                      return True
+              return False
+
+          # 2. Ingresso iniziale in gioco (screen2.png)
+          nodes = dump_ui_nodes()
+          labels = [f"{n['label']}@({n['cx']},{n['cy']})" for n in nodes if n["label"]]
+          print("Elementi UI rilevati al menu:", labels, flush=True)
+
+          candidates = [(n["cx"], n["cy"], n["label"], btn_key(n)) for n in nodes if PLAY_RE.search(n["label"])]
+          for n in get_interactive_buttons(nodes):
+              if n["clickable"] and not BACK_RE.match(n["label"]):
+                  candidates.append((n["cx"], n["cy"], n["label"] or "clickable", btn_key(n)))
+          for pct in (0.65, 0.62, 0.68, 0.58, 0.54, 0.72, 0.50, 0.76, 0.45, 0.80, 0.84, 0.40):
+              candidates.append((W // 2, int(H * pct), f"grid_y_{int(pct*100)}%", None))
+
+          entered_game = False
+          for cx, cy, why, key in candidates:
+              recorder.ensure_running()
+              dismiss_interruptions()
+              print(f"Provo pulsante avvio [{why}]...", flush=True)
+              tap(cx, cy)
+              if key:
+                  record_click(key)
+              time.sleep(1.6)
+              ensure_app_foreground(pkg)
+              screencap("tmp_after.png")
+              d = avg_diff(screen_path(1), "tmp_after.png")
+              print(f"Cambio schermo dopo tap: diff={d:.2f}", flush=True)
+              if d > 3.0:
+                  shutil.copy2("tmp_after.png", screen_path(2))
+                  entered_game = True
+                  break
+
+          if not entered_game:
+              shutil.copy2(screen_path(1), screen_path(2))
+
+          # Pool vario di interazioni gameplay
+          cx_mid, cy_mid = W // 2, int(H * 0.60)
+          action_pool = [
+              lambda: swipe(int(W * 0.22), cy_mid, int(W * 0.78), cy_mid, 280),
+              lambda: swipe(int(W * 0.78), cy_mid, int(W * 0.22), cy_mid, 280),
+              lambda: tap(cx_mid, cy_mid),
+              lambda: swipe(cx_mid, int(H * 0.72), cx_mid, int(H * 0.36), 300),
+              lambda: tap(int(W * 0.28), int(H * 0.65)),
+              lambda: tap(int(W * 0.72), int(H * 0.65)),
+              lambda: swipe(int(W * 0.28), int(H * 0.55), int(W * 0.74), int(H * 0.43), 320),
+              lambda: swipe(int(W * 0.74), int(H * 0.55), int(W * 0.26), int(H * 0.43), 320),
+              lambda: tap(int(W * 0.50), int(H * 0.46)),
+              lambda: swipe(cx_mid, int(H * 0.44), cx_mid, int(H * 0.76), 300),
+              lambda: swipe(int(W * 0.18), int(H * 0.62), int(W * 0.82), int(H * 0.62), 550),
+              lambda: tap(int(W * 0.35), int(H * 0.52)),
+              lambda: tap(int(W * 0.65), int(H * 0.52)),
+              lambda: tap(int(W * 0.50), int(H * 0.74)),
+          ]
+
+          # Zone tipiche per giochi canvas/Unity senza nodi UI XML (tab inferiori, icone laterali, bottoni centrali)
+          canvas_probe_zones = [
+              (int(W * 0.15), int(H * 0.88), "canvas_tab_1"),
+              (int(W * 0.35), int(H * 0.88), "canvas_tab_2"),
+              (int(W * 0.65), int(H * 0.88), "canvas_tab_3"),
+              (int(W * 0.85), int(H * 0.88), "canvas_tab_4"),
+              (int(W * 0.12), int(H * 0.12), "canvas_top_left"),
+              (int(W * 0.88), int(H * 0.12), "canvas_top_right"),
+              (int(W * 0.14), int(H * 0.45), "canvas_left_mid"),
+              (int(W * 0.86), int(H * 0.45), "canvas_right_mid"),
+              (int(W * 0.50), int(H * 0.72), "canvas_cta_low"),
+              (int(W * 0.50), int(H * 0.56), "canvas_cta_mid"),
+          ]
+
+          saved_shots = 2
+          last_shot_ts = time.monotonic()
+          remaining_budget = max(60.0, TOTAL_VIDEO_SECONDS - (time.monotonic() - session_start))
+          shot_interval = remaining_budget / max(1, (TOTAL_SCREENSHOTS - 2))
+
+          def maybe_capture_screenshot(force=False):
+              global saved_shots, last_shot_ts
+              if saved_shots >= TOTAL_SCREENSHOTS:
+                  return
+              now = time.monotonic()
+              if not force and (now - last_shot_ts) < (shot_interval * 0.75):
+                  return
+              screencap("tmp_shot.png")
+              prev_file = screen_path(saved_shots)
+              d = avg_diff(prev_file, "tmp_shot.png")
+              if force or d > 2.2 or (now - last_shot_ts) >= shot_interval:
+                  saved_shots += 1
+                  dst = screen_path(saved_shots)
+                  shutil.move("tmp_shot.png", dst)
+                  last_shot_ts = now
+                  print(f"Screenshot {saved_shots}/{TOTAL_SCREENSHOTS} salvato -> {dst} (diff={d:.2f})", flush=True)
+              else:
+                  os.remove("tmp_shot.png")
+
+          def try_back_or_close():
+              cur_nodes = dump_ui_nodes()
+              for n in get_interactive_buttons(cur_nodes):
+                  if BACK_RE.match(n["label"]):
+                      print(f"Esco dalla sezione premendo [{n['label']}]", flush=True)
+                      tap(n["cx"], n["cy"])
+                      time.sleep(1.5)
+                      return
+              print("Premo KEYCODE_BACK per cambiare schermata", flush=True)
+              adb(["shell", "input", "keyevent", "KEYCODE_BACK"])
+              time.sleep(1.5)
+              ensure_app_foreground(pkg)
+
+          # 3. Ciclo principale di ~5 minuti: alterna esplorazione pulsanti/menu e gameplay attivo
+          act_idx = 0
+          probe_idx = 0
+          cycle = 0
+          end_time = session_start + TOTAL_VIDEO_SECONDS
+
+          while time.monotonic() < end_time:
+              cycle += 1
+              recorder.ensure_running()
+              ensure_app_foreground(pkg)
+              print(f"=== Ciclo {cycle} (trascorso {int(time.monotonic() - session_start)}s / {TOTAL_VIDEO_SECONDS}s) ===", flush=True)
+
+              # A) Fase esplorazione pulsanti diversi (menu, tab, shop, livelli, impostazioni, modalità)
+              for step_i in range(3):
+                  if time.monotonic() >= end_time:
+                      break
+                  recorder.ensure_running()
+                  cur_nodes = dump_ui_nodes()
+                  picked = pick_best_button(cur_nodes, mode="explore")
+                  if picked:
+                      key, btn, score = picked
+                      lbl = btn["label"] or btn["res_id"] or "icon"
+                      print(f"Esploro pulsante [{lbl}] (score={score}) @ ({btn['cx']},{btn['cy']})", flush=True)
+                      screencap("tmp_before_btn.png")
+                      tap(btn["cx"], btn["cy"])
+                      record_click(key)
+                      time.sleep(2.0)
+                      ensure_app_foreground(pkg)
+                      screencap("tmp_after_btn.png")
+                      d = avg_diff("tmp_before_btn.png", "tmp_after_btn.png")
+                      print(f"Effetto pulsante [{lbl}]: diff={d:.2f}", flush=True)
+                      if d > 2.5:
+                          maybe_capture_screenshot(force=False)
+                          # Se la nuova schermata ha liste scorrevoli, scorri per mostrarla nel video
+                          scroll_if_present(dump_ui_nodes())
+                          time.sleep(1.2)
+                  else:
+                      # Fallback per giochi senza nodi UI (Unity/OpenGL)
+                      px, py, pname = canvas_probe_zones[probe_idx % len(canvas_probe_zones)]
+                      probe_idx += 1
+                      print(f"Probe canvas [{pname}] @ ({px},{py})", flush=True)
+                      tap(px, py)
+                      time.sleep(2.0)
+                      ensure_app_foreground(pkg)
+                      maybe_capture_screenshot(force=False)
+
+              # Dopo qualche tap nei menu, torna indietro o avvia una partita
+              if time.monotonic() < end_time:
+                  cur_nodes = dump_ui_nodes()
+                  picked_play = pick_best_button(cur_nodes, mode="play")
+                  if picked_play and picked_play[2] > 20:
+                      key, btn, _ = picked_play
+                      print(f"Avvio azione/partita [{btn['label'] or 'play'}] @ ({btn['cx']},{btn['cy']})", flush=True)
+                      tap(btn["cx"], btn["cy"])
+                      record_click(key)
+                      time.sleep(2.0)
+                      ensure_app_foreground(pkg)
+                      maybe_capture_screenshot(force=False)
+
+              # B) Fase gameplay attivo (~24s per ciclo) con controllo periodico di nuovi pulsanti in-game
+              gameplay_end = min(end_time, time.monotonic() + 24.0)
+              last_ui_check = time.monotonic()
+              while time.monotonic() < gameplay_end:
+                  recorder.ensure_running()
+                  action_pool[act_idx % len(action_pool)]()
+                  act_idx += 1
+                  time.sleep(0.95)
+
+                  if (time.monotonic() - last_ui_check) >= 8.0:
+                      last_ui_check = time.monotonic()
+                      ensure_app_foreground(pkg)
+                      in_game_nodes = dump_ui_nodes()
+                      # Cerca eventuali pulsanti comparsi durante il gameplay (power-up, scelte, riprova, next)
+                      in_game_btns = [
+                          n for n in get_interactive_buttons(in_game_nodes)
+                          if (PLAY_RE.search(n["label"]) or FEATURE_RE.search(n["label"])) and not BACK_RE.match(n["label"])
+                      ]
+                      if in_game_btns:
+                          b = in_game_btns[0]
+                          key = btn_key(b)
+                          if click_history.get(key, {}).get("count", 0) < 4:
+                              print(f"Pulsante in-game rilevato [{b['label']}] @ ({b['cx']},{b['cy']})", flush=True)
+                              tap(b["cx"], b["cy"])
+                              record_click(key)
+                              time.sleep(1.3)
+                      maybe_capture_screenshot(force=False)
+
+              # A cicli alterni prova a tornare indietro per cambiare ramo/menu nel ciclo successivo
+              if time.monotonic() < end_time and (cycle % 2 == 1):
+                  try_back_or_close()
+
+          # Completa eventuali screenshot mancanti prima di fermare la registrazione
+          while saved_shots < TOTAL_SCREENSHOTS:
+              maybe_capture_screenshot(force=True)
+              if saved_shots < TOTAL_SCREENSHOTS:
+                  action_pool[act_idx % len(action_pool)]()
+                  act_idx += 1
+                  time.sleep(1.0)
+
+          recorder.stop()
+
+          for f in ("tmp_prev.png", "tmp_curr.png", "tmp_after.png", "tmp_before_btn.png", "tmp_after_btn.png", "tmp_shot.png", "ui.xml"):
+              if os.path.exists(f):
+                  os.remove(f)
+          EOF
+
+          cat << 'EOF' > capture.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          mkdir -p preview
+          rm -f preview/screen*.png preview/gameplay.mp4 raw_part_*.webm
+
+          adb wait-for-device
+
+          # Disabilita dialoghi di errore Android e sblocca schermo
+          adb shell settings put global hide_error_dialogs 1 || true
+          adb shell settings put secure anr_show_background 0 || true
+          adb shell input keyevent KEYCODE_WAKEUP || true
+          adb shell wm dismiss-keyguard || true
+
+          # Chiude eventuali dialoghi di errore apparsi al boot prima di installare/registrare
+          python3 auto_play.py --dismiss-dialogs
+
+          adb install -r -g app.apk
+
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          AAPT=$(find "$SDK_DIR/build-tools" -name aapt 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$AAPT" ]; then
+            PKG=$("$AAPT" dump badging app.apk | awk -F"'" '/package: name=/{print $2}')
+          else
+            PKG=$(adb shell pm list packages -3 | tr -d '\r' | sed 's/package://' | tail -n 1)
+          fi
+          echo "Package rilevato: $PKG"
+
+          # Ricontrolla eventuali popup comparsi dopo l'installazione prima di avviare il tour video
+          python3 auto_play.py --dismiss-dialogs
+
+          python3 auto_play.py "$PKG"
+
+          # Unisce tutti i segmenti WebM registrati in un unico preview/gameplay.mp4 fluido a 30fps
+          python3 - << 'PY'
+          import glob, os, re, subprocess
+
+          parts = sorted(
+              [p for p in glob.glob("raw_part_*.webm") if os.path.getsize(p) > 10240],
+              key=lambda p: int(re.search(r"(\d+)", p).group(1))
+          )
+          if not parts:
+              raise SystemExit("❌ Nessun segmento video registrato trovato!")
+
+          print("Segmenti da unire:", parts, flush=True)
+          cmd = ["ffmpeg", "-y"]
+          for p in parts:
+              cmd.extend(["-i", p])
+
+          if len(parts) == 1:
+              cmd.extend([
+                  "-c:v", "libx264", "-preset", "fast", "-crf", "25",
+                  "-r", "30", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                  "preview/gameplay.mp4"
+              ])
+          else:
+              filters = []
+              concat_inputs = []
+              for i in range(len(parts)):
+                  filters.append(f"[{i}:v]fps=30,setpts=PTS-STARTPTS[v{i}]")
+                  concat_inputs.append(f"[v{i}]")
+              fc = ";".join(filters) + ";" + "".join(concat_inputs) + f"concat=n={len(parts)}:v=1:a=0[v]"
+              cmd.extend([
+                  "-filter_complex", fc,
+                  "-map", "[v]",
+                  "-c:v", "libx264", "-preset", "fast", "-crf", "25",
+                  "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                  "preview/gameplay.mp4"
+              ])
+
+          subprocess.check_call(cmd)
+          PY
+
+          ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 preview/gameplay.mp4 || true
+          ls -lh preview/
+
+          rm -f raw_part_*.webm app.apk capture.sh auto_play.py
+          EOF
+          chmod +x capture.sh
+
+      - name: Avvia Emulatore, registra gameplay.mp4 (~5 min) e scatta screen1..15.png
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -79,51 +727,13 @@ jobs:
           profile: pixel_6
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot-save
           disable-animations: true
-          script: |
-            # 1. Installa l'APK Universale (contiene x86_64 per l'emulatore)
-            adb install -r app.apk
+          script: bash ./capture.sh
 
-            # 2. Ricava il package ID (prima prova aapt, altrimenti legge da adb)
-            AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt 2>/dev/null | sort -V | tail -n 1 || true)
-            if [ -n "$AAPT" ]; then
-              PKG=$("$AAPT" dump badging app.apk | awk -F"'" '/package: name=/{print $2}')
-            else
-              PKG=$(adb shell pm list packages -3 | tr -d '\r' | sed 's/package://' | tail -n 1)
-            fi
-            echo "Package rilevato: $PKG"
-
-            # 3. Avvia registrazione video e lancia l'app
-            adb emu screenrecord start --time-limit 30 ./raw_preview.webm
-            adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1
-
-            # Attende eventuale video intro + schermata iniziale
-            sleep 7
-            adb exec-out screencap -p > screen1.png
-
-            # 4. Simula tap sui pulsanti centrali/bassi (es. Gioca/Start)
-            adb shell input tap 540 1200
-            sleep 1
-            adb shell input tap 540 1450
-            sleep 3
-            adb exec-out screencap -p > screen2.png
-
-            # 5. Simula tocchi/interazioni di gameplay per qualche secondo
-            adb shell monkey -p "$PKG" --throttle 350 -v 25 >/dev/null 2>&1 || true
-            adb exec-out screencap -p > screen3.png
-
-            # 6. Ferma registrazione e converte in MP4 compresso
-            adb emu screenrecord stop
-            sleep 2
-            ffmpeg -y -i raw_preview.webm -c:v libx264 -preset fast -crf 24 -pix_fmt yuv420p -movflags +faststart -t 20 gameplay.mp4
-
-            # Pulizia file temporanei
-            rm -f raw_preview.webm app.apk
-
-      - name: Salva screen1..3.png e gameplay.mp4 nel repo pubblico
+      - name: Salva preview (screen1..15.png e gameplay.mp4) nel repo pubblico
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add screen1.png screen2.png screen3.png gameplay.mp4
+          git add -A preview/
           if ! git diff --cached --quiet; then
             git commit -m "📸 Aggiorna screenshot e video gameplay automatici"
             git push
