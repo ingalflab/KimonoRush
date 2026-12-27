@@ -16,6 +16,7 @@ dependencies:
   material_ui: any
 
 dev_dependencies:
+  flutter_launcher_icons: '^0.13.1'
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
@@ -26,3 +27,8 @@ flutter:
     - asset/img/
     - asset/audio/
     - asset/intro/
+
+flutter_launcher_icons:
+  android: true
+  ios: false
+  image_path: "asset/img/icona.png"
