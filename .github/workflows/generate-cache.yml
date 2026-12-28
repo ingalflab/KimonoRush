@@ -32,10 +32,15 @@ jobs:
       - name: Scarica dipendenze pub & gradle
         run: |
           if [ -f "pubspec.yaml" ]; then
-            flutter create . --platforms=android
+            # Usiamo --project-name app_cache per evitare errori se il repo ha lettere maiuscole (es. KimonoRush)
+            flutter create --project-name app_cache --platforms=android . || true
             flutter pub get
-            cd android && ./gradlew --version || true
-            cd ..
+            if [ -d "android" ]; then
+              cd android
+              chmod +x gradlew || true
+              ./gradlew --version || true
+              cd ..
+            fi
           fi
 
       # 5. Impacchetta la cache generata sul runner
@@ -46,11 +51,12 @@ jobs:
           if [ -d "$HOME/.gradle" ]; then cp -r "$HOME/.gradle" cache_bundle/gradle; fi
           
           tar -czf flutter-cache.tar.gz -C cache_bundle .
+          ls -lh flutter-cache.tar.gz
 
       # 6. Pubblica la Release sul repo pubblico
       - name: Rilascia Release 'cache-deps'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }} # Basta il token automatico del repo pubblico!
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }} # Token automatico con permessi contents: write
         run: |
           TAG_NAME="cache-deps"
           gh release delete "$TAG_NAME" --yes --cleanup-tag || true
