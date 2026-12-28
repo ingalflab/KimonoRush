@@ -32,52 +32,51 @@ jobs:
       - name: Pre-scarica dipendenze Android e CMake
         run: |
           if [ -f "pubspec.yaml" ]; then
-            # 1. Crea la struttura Android con nome pacchetto valido
             flutter create --project-name app_cache --platforms=android . || true
             flutter pub get
-            
-            # 2. Accetta le licenze Android SDK per evitare prompt bloccanti
             yes | sdkmanager --licenses || true
-
-            # 3. Avvia build debug preliminare: scarica CMake, Gradle, Kotlin e tutti i .jar/.aar
             flutter build apk --debug || true
+            if [ -d "android" ]; then
+              cd android && ./gradlew --stop || true
+              cd ..
+            fi
           fi
 
-      # 5. Pulisce la spazzatura temporanea ed impacchetta (mantenendo il file < 1 GB)
+      # 5. Impacchetta SOLO le vere dipendenze (evita > 2GB di transforms/daemon/cache temporanee)
       - name: Componi archivio cache
         run: |
           mkdir -p cache_bundle
-          
-          # 1. Pulisce la cartella Gradle dai file di processo inutili e pesanti (> 1.5 GB di log/daemon)
+
+          # 1. Cache Gradle: solo wrapper + dipendenze scaricate (modules-2)
           if [ -d "$HOME/.gradle" ]; then
-            echo "🧹 Pulizia file temporanei e daemon di Gradle..."
-            rm -rf "$HOME/.gradle/daemon"
-            rm -rf "$HOME/.gradle/workers"
-            rm -rf "$HOME/.gradle/caches"/*/transforms-*
-            rm -rf "$HOME/.gradle/caches"/*/executionHistory
-            find "$HOME/.gradle" -name "*.lock" -type f -delete || true
-            find "$HOME/.gradle" -name "*.bin" -type f -delete || true
-            find "$HOME/.gradle" -name "*.log" -type f -delete || true
-            
-            mkdir -p cache_bundle/gradle
-            cp -r "$HOME/.gradle/." cache_bundle/gradle/
+            mkdir -p cache_bundle/gradle/caches
+            if [ -d "$HOME/.gradle/wrapper" ]; then
+              cp -r "$HOME/.gradle/wrapper" cache_bundle/gradle/
+            fi
+            if [ -d "$HOME/.gradle/caches/modules-2" ]; then
+              cp -r "$HOME/.gradle/caches/modules-2" cache_bundle/gradle/caches/
+            fi
+            find cache_bundle/gradle -name "*.lock" -type f -delete || true
           fi
-          
+
           # 2. Cache Dart/Flutter
-          if [ -d "$HOME/.pub-cache" ]; then 
+          if [ -d "$HOME/.pub-cache" ]; then
             mkdir -p cache_bundle/pub-cache
             cp -r "$HOME/.pub-cache/." cache_bundle/pub-cache/
           fi
 
-          # 3. Cache CMake dell'Android SDK
-          if [ -d "$ANDROID_HOME/cmake" ]; then
+          # 3. Cache CMake dell'Android SDK (solo 3.22.1)
+          if [ -d "$ANDROID_HOME/cmake/3.22.1" ]; then
             mkdir -p cache_bundle/android_sdk/cmake
-            cp -r "$ANDROID_HOME/cmake/." cache_bundle/android_sdk/cmake/
+            cp -r "$ANDROID_HOME/cmake/3.22.1" cache_bundle/android_sdk/cmake/
           fi
-          
+
+          echo "📊 Dimensione cartelle prima della compressione:"
+          du -sh cache_bundle/* 2>/dev/null || true
+
           # 4. Creazione archivio compresso
           tar -czf flutter-cache.tar.gz -C cache_bundle .
-          
+
           echo "📏 Dimensione archivio finale (deve essere inferiore a 2GB):"
           ls -lh flutter-cache.tar.gz
 
@@ -87,12 +86,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG_NAME="cache-deps"
-          
-          # Cancella la release precedente se presente
+
+          # Cancella la release precedente se presente (inclusa eventuale release vuota fallita)
           gh release delete "$TAG_NAME" --yes --cleanup-tag || true
-          
-          # Crea la nuova release allegando l'archivio alleggerito
+
+          # Crea la nuova release allegando l'archivio compatto
           gh release create "$TAG_NAME" flutter-cache.tar.gz \
             --title "Flutter & Gradle Dependencies Cache" \
-            --notes "Cache completa: pub-cache, gradle (librerie pulite) e cmake" \
+            --notes "Cache completa: pub-cache, gradle (wrapper + modules-2) e cmake 3.22.1" \
             --latest=false
