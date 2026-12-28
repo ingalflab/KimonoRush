@@ -39,32 +39,46 @@ jobs:
             # 2. Accetta le licenze Android SDK per evitare prompt bloccanti
             yes | sdkmanager --licenses || true
 
-            # 3. Avvia una build debug preliminare: scarica CMake, Gradle, Kotlin e tutti i .jar/.aar
+            # 3. Avvia build debug preliminare: scarica CMake, Gradle, Kotlin e tutti i .jar/.aar
             flutter build apk --debug || true
           fi
 
-      # 5. Impacchetta tutte le cache (Dart, Gradle e CMake dell'Android SDK)
+      # 5. Pulisce la spazzatura temporanea ed impacchetta (mantenendo il file < 1 GB)
       - name: Componi archivio cache
         run: |
           mkdir -p cache_bundle
           
-          # Cache Dart/Flutter
-          if [ -d "$HOME/.pub-cache" ]; then 
-            cp -r "$HOME/.pub-cache" cache_bundle/pub-cache
+          # 1. Pulisce la cartella Gradle dai file di processo inutili e pesanti (> 1.5 GB di log/daemon)
+          if [ -d "$HOME/.gradle" ]; then
+            echo "🧹 Pulizia file temporanei e daemon di Gradle..."
+            rm -rf "$HOME/.gradle/daemon"
+            rm -rf "$HOME/.gradle/workers"
+            rm -rf "$HOME/.gradle/caches"/*/transforms-*
+            rm -rf "$HOME/.gradle/caches"/*/executionHistory
+            find "$HOME/.gradle" -name "*.lock" -type f -delete || true
+            find "$HOME/.gradle" -name "*.bin" -type f -delete || true
+            find "$HOME/.gradle" -name "*.log" -type f -delete || true
+            
+            mkdir -p cache_bundle/gradle
+            cp -r "$HOME/.gradle/." cache_bundle/gradle/
           fi
           
-          # Cache Gradle (dipendenze, wrapper, plugin)
-          if [ -d "$HOME/.gradle" ]; then 
-            cp -r "$HOME/.gradle" cache_bundle/gradle
+          # 2. Cache Dart/Flutter
+          if [ -d "$HOME/.pub-cache" ]; then 
+            mkdir -p cache_bundle/pub-cache
+            cp -r "$HOME/.pub-cache/." cache_bundle/pub-cache/
           fi
 
-          # Cache CMake (evita i 7 minuti di download di CMake 3.22.1 sul Master)
+          # 3. Cache CMake dell'Android SDK
           if [ -d "$ANDROID_HOME/cmake" ]; then
-            mkdir -p cache_bundle/android_sdk
-            cp -r "$ANDROID_HOME/cmake" cache_bundle/android_sdk/cmake
+            mkdir -p cache_bundle/android_sdk/cmake
+            cp -r "$ANDROID_HOME/cmake/." cache_bundle/android_sdk/cmake/
           fi
           
+          # 4. Creazione archivio compresso
           tar -czf flutter-cache.tar.gz -C cache_bundle .
+          
+          echo "📏 Dimensione archivio finale (deve essere inferiore a 2GB):"
           ls -lh flutter-cache.tar.gz
 
       # 6. Pubblica la Release sul repo pubblico
@@ -77,8 +91,8 @@ jobs:
           # Cancella la release precedente se presente
           gh release delete "$TAG_NAME" --yes --cleanup-tag || true
           
-          # Crea la nuova release allegando l'archivio completo
+          # Crea la nuova release allegando l'archivio alleggerito
           gh release create "$TAG_NAME" flutter-cache.tar.gz \
             --title "Flutter & Gradle Dependencies Cache" \
-            --notes "Cache completa: pub-cache, gradle e cmake" \
+            --notes "Cache completa: pub-cache, gradle (librerie pulite) e cmake" \
             --latest=false
